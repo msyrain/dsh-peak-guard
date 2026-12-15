@@ -32,8 +32,8 @@ export const name = PLUGIN_NAME
  * Required services.
  *
  * `llm` supplies the waterfall and `agents` resolves the calling agent from
- * `options.sessionId` — the event itself carries no agent. The confirmation
- * seams (`approval`, `userQuestions`) and the sidebar toggle's `webServer` are
+ * `options.sessionId` — the event itself carries no agent. The interactive
+ * confirmation seam (`userQuestions`) and the sidebar toggle's `webServer` are
  * read optionally with `ctx.get`, because a headless composition mounts none of
  * them and must still load this plugin.
  */
@@ -198,28 +198,23 @@ export function apply(ctx, rawConfig = {}) {
    * model call without a loader reload.
    */
   let runtimeEnabled = readRuntimeState(statePath) ?? config.enabled
+  /**
+   * Last user-facing status raised by the gate, shown by the sidebar only.
+   *
+   * This must never travel through `agent.inject()`: DSH delivers injected
+   * user messages to the model as next-step input and runs another step while
+   * any is pending. A notice that caused another model call is not a notice;
+   * on the fail-open path it would re-enter this gate and allow again forever.
+   */
+  let lastNotice
   /** In-flight confirmations, drained on disposal. */
   const active = new Set()
-  /** `sessionId → Map<route, { decision, windowKey }>` per-session repeat-ask memo. */
-  const memo = new Map()
   /**
    * `route|windowKey → decision` process-wide memo used by `askScope: 'window'`
    * (the default), which is what reduces the confirmation to once per peak
    * window instead of once per model call.
    */
   const sharedMemo = new Map()
-  /** Message constructor from the LLM vocabulary; `undefined` if unresolvable. */
-  let createUserMessage
-
-  // Resolve the message constructor once. `agent.inject()` takes a
-  // `UserMessage`, and `@deepseek-ai/dsh-llm` is present in every composition
-  // that mounts the LLM service this plugin already injects — but the plugin
-  // stays loadable (logging instead of injecting) if resolution ever fails.
-  void import('@deepseek-ai/dsh-llm').then(
-    (module) => { createUserMessage = module.createUserMessage },
-    (error) => { logger?.debug?.(`dsh-peak-guard: message vocabulary unavailable: ${describe(error)}`) },
-  )
-
   /**
    * Publish the sidebar toggle's read/write route.
    *
@@ -256,6 +251,7 @@ export function apply(ctx, rawConfig = {}) {
       enabled: runtimeEnabled,
       configuredEnabled: config.enabled,
       statePath,
+      ...lastNotice === undefined ? {} : { notice: lastNotice },
       ...describeStanding(config),
     })
     let unregister
@@ -279,6 +275,7 @@ export function apply(ctx, rawConfig = {}) {
             return
           }
           runtimeEnabled = body.enabled
+          lastNotice = undefined
           try {
             writeRuntimeState(statePath, runtimeEnabled)
           } catch (error) {
@@ -330,13 +327,14 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   /**
-   * Ask the human through whichever confirmation seam this composition mounts.
+   * Ask the human through the `userQuestions` service.
    *
-   * The approval seam honors the session's own policy: under `never` it answers
-   * `rejected` without dispatching anyone, so the guard must not read that as a
-   * decision. It checks the effective policy first and falls through to the
-   * user-questions seam, which is a separate channel and stays interactive
-   * under any approval policy.
+   * This is the public, policy-independent interactive seam. The approval
+   * service is deliberately not used: its public contract exposes no effective
+   * policy query, and asking through it under `never` would record a rejection
+   * that the user never made. `userQuestions` accepts an ordinary live root
+   * agent under every approval policy; delegated subagents are handled before
+   * reaching this function because DSH rejects them with DELEGATED_CALLER.
    *
    * @param {object} agent - the live calling agent.
    * @param {{ provider: string, model: string }} call - the intercepted route.
@@ -353,28 +351,6 @@ export function apply(ctx, rawConfig = {}) {
         ? '若当前无人应答，本次调用将按「确认调用」继续。'
         : '若当前无人应答，本次调用将被中止。',
     })
-    const approval = ctx.get('approval')
-    const session = agent.session
-    if (approval !== undefined && typeof approval.request === 'function'
-      && typeof approval.effectivePolicy === 'function' && session !== undefined) {
-      // `never` auto-rejects before any answerer runs, so asking under it would
-      // burn a durable audit pair for a decision the user never made.
-      if (approval.effectivePolicy(session) === 'ask') {
-        try {
-          const outcome = await approval.request({
-            agent,
-            toolName: 'llm.call',
-            reason: `${prompt.question}\n${prompt.detail}`,
-            ...signal === undefined ? {} : { signal },
-          })
-          if (outcome === 'allowed-once') return { outcome: 'approved', channel: 'approval' }
-          if (outcome === 'rejected' || outcome === 'cancelled') return { outcome: 'declined', channel: 'approval' }
-        } catch (error) {
-          logger?.warn?.(`dsh-peak-guard: approval channel failed, trying user-questions: ${describe(error)}`)
-        }
-      }
-    }
-
     const questions = ctx.get('userQuestions')
     if (questions !== undefined && typeof questions.ask === 'function') {
       try {
@@ -407,6 +383,19 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   /**
+   * Whether an Agent belongs to DSH's delegated subagent tree.
+   *
+   * `AgentRegistry.roots()` was removed after the API this plugin originally
+   * targeted. DSH's migration contract is the durable Session origin:
+   * ordinary agents (including historical ordinary forks) are not subagents.
+   * @param {object | undefined} agent - the live calling agent, when found.
+   * @returns {boolean} whether this call comes from a delegated subagent.
+   */
+  function isDelegatedAgent(agent) {
+    return agent?.session?.header?.origin === 'subagent'
+  }
+
+  /**
    * Read the chosen option label out of either answer shape this seam has
    * shipped: the current `{ answers: [{ id, selected, custom }] }` and the
    * earlier provider `{ selected }` form.
@@ -426,87 +415,89 @@ export function apply(ctx, rawConfig = {}) {
   }
 
   /**
-   * Identity of the classification window a decision belongs to, so a memoized
-   * answer stops applying once its window has passed.
+   * Identity of the peak-window occurrence a decision belongs to, so a memoized
+   * answer stops applying once that occurrence has passed.
+   *
+   * The next off-peak boundary is normalized to its minute instant: calls at
+   * different seconds inside one occurrence therefore share a key, a window
+   * wrapping past midnight keeps one key on both sides of midnight, and two
+   * unlabeled windows in the same local day no longer collide on the shared
+   * `basis` fallback. An unbounded all-day peak has no boundary and falls back
+   * to the DSH-zoned date plus the matched window identity.
    * @param {Date} now - the decision instant.
    * @param {ReturnType<typeof decide>} decision - the classification.
-   * @returns {string} a key unique per local day and matched window.
+   * @returns {string} a key unique per continuous peak occurrence.
    */
   function decisionWindowKey(now, decision) {
-    const matched = decision.window.label ?? decision.window.basis
-    return `${now.toISOString().slice(0, 10)}|${decision.window.timeZone}|${matched}`
+    const window = decision.window
+    const matched = window.windowId ?? window.label ?? window.basis
+    const next = window.nextOffPeak
+    if (next?.withinADay === true) {
+      const boundaryMs = Math.floor((now.getTime() + next.minutes * 60_000) / 60_000) * 60_000
+      return `${window.timeZone}|${matched}|${new Date(boundaryMs).toISOString()}`
+    }
+    return `${window.timeZone}|${matched}|${window.date ?? now.toISOString().slice(0, 10)}`
   }
 
   /**
-   * Read one remembered decision for this route and window.
+   * Read one remembered decision for this route and peak occurrence.
    *
-   * The per-agent layer is consulted first so `askScope: 'call'` can stay
-   * per-session; the process-wide layer is the fallback, which is what makes a
-   * decision survive a call whose session has no live agent (a headless turn)
-   * and what carries a `askScope: 'window'` approval to any later call in the
-   * same window.
+   * Remembering is exclusively the `askScope: 'window'` behaviour. With
+   * `askScope: 'call'` every matching model call must ask again, even though
+   * `suppressRepeatAsks` remains at its default true; `suppressRepeatAsks:
+   * false` additionally disables remembering for window scope. The memo is
+   * process-wide so an approval also covers a later call whose session has no
+   * live agent (a headless turn) in the same window.
    *
-   * @param {object | undefined} agent - the calling agent, when live.
    * @param {{ provider: string, model: string }} call - the intercepted route.
    * @param {string} windowKey - the current window key.
    * @returns {'approved' | 'declined' | undefined} the remembered decision.
    */
-  function readMemo(agent, call, windowKey) {
-    if (!config.suppressRepeatAsks) return undefined
+  function readMemo(call, windowKey) {
+    if (!config.suppressRepeatAsks || config.askScope !== 'window') return undefined
     const route = `${call.provider}/${call.model}`
-    const key = `${route}|${windowKey}`
-    const perAgent = agent === undefined ? undefined : memo.get(agent.id)?.get(route)
-    if (perAgent !== undefined && perAgent.windowKey === windowKey) return perAgent.outcome
-    return sharedMemo.get(key)
+    return sharedMemo.get(`${route}|${windowKey}`)
   }
 
   /**
    * Remember one decision for the rest of its window.
-   * @param {object | undefined} agent - the calling agent, when live.
+   *
+   * Nothing is stored for `askScope: 'call'` (ask on every model call) or when
+   * `suppressRepeatAsks` is false. There is deliberately no per-agent memo:
+   * that layer previously made the advertised per-call mode remember its first
+   * answer for the whole window.
    * @param {{ provider: string, model: string }} call - the intercepted route.
    * @param {string} windowKey - the window the decision belongs to.
    * @param {'approved' | 'declined'} outcome - the answer to remember.
    * @returns {void}
    */
-  function writeMemo(agent, call, windowKey, outcome) {
-    if (!config.suppressRepeatAsks) return
+  function writeMemo(call, windowKey, outcome) {
+    if (!config.suppressRepeatAsks || config.askScope !== 'window') return
     const route = `${call.provider}/${call.model}`
-    if (agent !== undefined) {
-      let routes = memo.get(agent.id)
-      if (routes === undefined) memo.set(agent.id, routes = new Map())
-      routes.set(route, { windowKey, outcome })
-    }
-    if (config.askScope === 'window') sharedMemo.set(`${route}|${windowKey}`, outcome)
+    sharedMemo.set(`${route}|${windowKey}`, outcome)
   }
 
   /**
-   * Surface a notice to the user without asking anything. The agent's message
-   * injection seam is what presents a plugin notice in the Web GUI; without a
-   * live agent (or without the message vocabulary) the notice degrades to the
-   * server log so the decision is still recorded somewhere.
-   * @param {object | undefined} agent - the calling agent, when live.
-   * @param {string} text - the notice body.
+   * Record a status for the sidebar's next poll, without touching the Agent.
+   *
+   * `agent.inject()` is deliberately not used: in current DSH it queues a
+   * model-visible next-step user message, so it would trigger extra billable
+   * model calls. `notifyOffPeak` and the fail-open path would re-enter the gate
+   * on every continuation and never settle. This in-memory value is read only
+   * by the authenticated sidebar route; it writes no session content and does
+   * not wake or extend the Agent.
+   * @param {'info' | 'warning'} level - how the sidebar should present it.
+   * @param {string} text - complete status text (also recorded in the log).
    * @param {string} summary - one-line account for the collapsed row.
    * @returns {void}
    */
-  function notify(agent, text, summary) {
-    if (typeof agent?.inject !== 'function' || createUserMessage === undefined) {
-      logger?.info?.(`dsh-peak-guard: ${text}`)
-      return
-    }
-    try {
-      agent.inject(createUserMessage({
-        content: [{ type: 'text', text }],
-        source: {
-          kind: 'plugin',
-          plugin: name,
-          form: 'notice',
-          summary: summary.slice(0, NOTICE_SUMMARY_MAX_CHARS),
-        },
-      }))
-    } catch (error) {
-      logger?.warn?.(`dsh-peak-guard: could not deliver notice: ${describe(error)}`)
-    }
+  function recordNotice(level, text, summary) {
+    lastNotice = Object.freeze({
+      level,
+      text: String(text),
+      summary: String(summary).slice(0, NOTICE_SUMMARY_MAX_CHARS),
+      at: new Date().toISOString(),
+    })
   }
 
   /**
@@ -628,23 +619,27 @@ export function apply(ctx, rawConfig = {}) {
       const agent = options.sessionId === undefined ? undefined : ctx.agents.get(options.sessionId)
       const route = `${call.provider}/${call.model}`
       const when = `${decision.window.localTime} ${decision.window.weekday} ${decision.window.timeZone}`
+      // The notice describes the previous matching call. The next such call
+      // replaces it or, when it passes without a new status, clears the stale one.
+      lastNotice = undefined
 
       if (decision.action === 'allow') {
         const text = `[dsh-peak-guard] 空闲时段调用 ${route}（${when}），按空闲价计费。`
-        if (decision.reason === 'off-peak' && config.notifyOffPeak) notify(agent, text, `空闲时段：${route}`)
+        if (decision.reason === 'off-peak' && config.notifyOffPeak) recordNotice('info', text, `空闲时段：${route}`)
         else logger?.info?.(`dsh-peak-guard: off-peak call to ${route} at ${when}`)
         yield* next()
         return
       }
 
       // ── peak: this call needs a human decision ──────────────────────────────
-      if (config.localAgentsOnly && agent !== undefined && !ctx.agents.roots().includes(agent)) {
+      const delegated = isDelegatedAgent(agent)
+      if (config.localAgentsOnly && delegated) {
         logger?.info?.(`dsh-peak-guard: peak call to ${route} from subagent ${agent.id} allowed without asking`)
         yield* next()
         return
       }
       const windowKey = decisionWindowKey(now, decision)
-      const remembered = agent === undefined ? undefined : readMemo(agent, call, windowKey)
+      const remembered = readMemo(call, windowKey)
       if (remembered === 'approved') {
         logger?.info?.(`dsh-peak-guard: peak call to ${route} reuses this window's approval`)
         yield* next()
@@ -658,20 +653,28 @@ export function apply(ctx, rawConfig = {}) {
       }
 
       let answer = { outcome: 'unavailable', channel: 'none' }
-      if (agent !== undefined) {
+      if (delegated) {
+        // DSH's userQuestions.ask rejects a delegated caller with
+        // DELEGATED_CALLER. Do not make a request that cannot be answered:
+        // localAgentsOnly:false means this call cannot be confirmed, so route
+        // it through the same explicit unaskableAction policy as any other
+        // call without an interactive channel.
+        logger?.warn?.(`dsh-peak-guard: peak call to ${route} from delegated subagent ${agent.id} cannot ask for confirmation`)
+        answer = { outcome: 'unavailable', channel: 'delegated-subagent' }
+      } else if (agent !== undefined) {
         answer = await withTimeout(askHuman(agent, call, decision, options.signal), options.signal)
       }
       options.signal?.throwIfAborted()
 
       if (answer.outcome === 'approved') {
-        if (agent !== undefined) writeMemo(agent, call, windowKey, 'approved')
+        writeMemo(call, windowKey, 'approved')
         logger?.info?.(`dsh-peak-guard: peak call to ${route} confirmed via ${answer.channel}`)
-        notify(agent, `[dsh-peak-guard] 已在高峰时段（${when}）确认调用 ${route}。`, `高峰时段已确认：${route}`)
+        recordNotice('info', `[dsh-peak-guard] 已在高峰时段（${when}）确认调用 ${route}。`, `高峰时段已确认：${route}`)
         yield* next()
         return
       }
       if (answer.outcome === 'declined') {
-        if (agent !== undefined) writeMemo(agent, call, windowKey, 'declined')
+        writeMemo(call, windowKey, 'declined')
         logger?.info?.(`dsh-peak-guard: peak call to ${route} declined via ${answer.channel}`)
         yield refusePeak(decision, `本次调用处于高峰时段（${when}），已按你的选择中止。`)
         return
@@ -680,14 +683,21 @@ export function apply(ctx, rawConfig = {}) {
       // ── nobody could answer ────────────────────────────────────────────────
       if (config.unaskableAction === 'block') {
         logger?.warn?.(`dsh-peak-guard: peak call to ${route} blocked: no confirmation channel (${answer.channel})`)
-        yield declined(`本次调用处于高峰时段（${when}），但当前会话没有可用的确认通道（unaskableAction: block），已中止。`)
+        const explanation = answer.channel === 'delegated-subagent'
+          ? '但 DSH 不对子智能体提供人工确认通道（unaskableAction: block）'
+          : '但当前会话没有可用的确认通道（unaskableAction: block）'
+        yield declined(`本次调用处于高峰时段（${when}），${explanation}，已中止。`)
         return
       }
       logger?.warn?.(`dsh-peak-guard: peak call to ${route} allowed without confirmation: ${answer.channel}`)
-      notify(
-        agent,
-        `[dsh-peak-guard] 无法发出确认请求（${answer.channel}），已按 unaskableAction: proceed 继续调用 ${route}（高峰价，${when}）。`,
-        `高峰时段未能确认：${route}`,
+      recordNotice(
+        'warning',
+        answer.channel === 'delegated-subagent'
+          ? `[dsh-peak-guard] 子智能体不能发起人工确认，已按 unaskableAction: proceed 继续调用 ${route}（高峰价，${when}）。`
+          : `[dsh-peak-guard] 无法发出确认请求（${answer.channel}），已按 unaskableAction: proceed 继续调用 ${route}（高峰价，${when}）。`,
+        answer.channel === 'delegated-subagent'
+          ? `子智能体未确认即继续：${route}`
+          : `高峰时段未能确认：${route}`,
       )
       yield* next()
     })()
@@ -704,7 +714,6 @@ export function apply(ctx, rawConfig = {}) {
     dispose()
     lifetime.abort(new Error('dsh-peak-guard plugin disposed'))
     await Promise.allSettled([...active])
-    memo.clear()
     sharedMemo.clear()
   }, 'dsh-peak-guard: abort and drain pending confirmations')
 

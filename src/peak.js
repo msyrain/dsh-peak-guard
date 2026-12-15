@@ -27,11 +27,14 @@ const SYSTEM_CLOCK = () => new Date()
  *
  * @param {Date} instant - the instant to render.
  * @param {string} timeZone - IANA zone name, e.g. `Asia/Shanghai`.
- * @returns {{ hour: number, minute: number, minutes: number, weekday: string, isWeekend: boolean, clock: string }} zoned fields.
+ * @returns {{ hour: number, minute: number, minutes: number, weekday: string, isWeekend: boolean, clock: string, date: string }} zoned fields.
  */
 export function zonedFields(instant, timeZone) {
   const parts = new Intl.DateTimeFormat('en-US', {
     timeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
     hour12: false,
     hour: '2-digit',
     minute: '2-digit',
@@ -42,6 +45,7 @@ export function zonedFields(instant, timeZone) {
   const hour = Number(read('hour')) % 24
   const minute = Number(read('minute'))
   const weekday = read('weekday')
+  const date = `${read('year')}-${read('month')}-${read('day')}`
   return {
     hour,
     minute,
@@ -49,6 +53,7 @@ export function zonedFields(instant, timeZone) {
     weekday,
     isWeekend: WEEKEND.includes(weekday),
     clock: `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`,
+    date,
   }
 }
 
@@ -127,8 +132,9 @@ export function parseClock(value) {
  * Decide whether one window claims the given zoned moment.
  *
  * `start` is inclusive and `end` exclusive, so two adjacent windows never both
- * claim an instant. A window whose `end` is not after its `start` wraps past
+ * claim an instant. A window whose `end` is earlier than its `start` wraps past
  * midnight, which is how the retired `00:30–08:30` daily rule is expressed.
+ * Equal endpoints form an empty interval, not a full-day wrap.
  * `weekdaysOnly` is what leaves weekend days entirely off-peak.
  *
  * @param {{ start: string, end: string, weekdaysOnly?: boolean }} window - the window.
@@ -250,7 +256,7 @@ export function formatPrice(price) {
  *   window: {
  *     localTime: string, weekday: string, timeZone: string, peak: string, offPeak: string,
  *     nextOffPeak?: { clock: string, weekday: string, countdown: string, minutes: number, withinADay: boolean },
- *     label?: string, basis: string,
+ *     label?: string, basis: string, date: string, windowId?: string,
  *   },
  *   pricing?: { match: string, entry: object },
  * }} the decision; `action: 'confirm'` means the gate must ask the human first.
@@ -278,6 +284,7 @@ export function decide(input) {
   const window = {
     localTime: classification.zoned.clock,
     weekday: classification.zoned.weekday,
+    date: classification.zoned.date,
     timeZone: config.timeZone,
     peak: renderWindows(config.peakWindows, config.timeZone) || '未配置高峰时段',
     offPeak: explicitOffPeak
@@ -286,6 +293,10 @@ export function decide(input) {
         : `${next.clock}（${next.countdown}后）`),
     ...next === undefined ? {} : { nextOffPeak: next },
     ...classification.matched?.label === undefined ? {} : { label: classification.matched.label },
+    ...classification.basis !== 'peak-window' ? {} : {
+      windowId: `${classification.matched.start}-${classification.matched.end}`
+        + `${classification.matched.weekdaysOnly === true ? '/weekdays' : '/daily'}`,
+    },
     basis: classification.basis,
   }
   const base = { peak: classification.peak, offPeak: classification.offPeak, window }

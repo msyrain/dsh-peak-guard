@@ -8,6 +8,8 @@
 
 > **关于三个名字。** npm 包名与客户端模块注册 id 都是 `dsh-peak-guard` —— 因为 DSH 客户端插件的清单名**就是**它在浏览器模块表里的键，浏览器按这个 id 取 bundle，所以它不能随意改。仓库名与本页标题用项目名 `deepseek-peak-guard`。侧边栏那一行显示中文标签 `峰谷计费守卫`。三者指同一个插件，其中只有包名是**有承重作用**的。
 
+> **兼容性：要求 DSH `^0.3.0-rc.2`（已在 `0.3.0-rc.2` 实测）。** 当前代码使用新版的 `ctx.agents`、`ctx.userQuestions` 与主题令牌；旧版 DSH 不再受支持。
+
 - 拦截面：`ctx.llm` 的 `llm/stream` 瀑布事件 —— 覆盖主对话循环、子智能体、compaction 摘要、会话标题等**所有**模型调用。
 - 拒绝即零成本：未确认时**不调用** `next()`，适配器不会被构造，不产生任何网络请求与计费。
 - 侧边栏开关：一键启用/禁用，状态持久化到磁盘，重启后保持。
@@ -163,11 +165,13 @@ Invoke-WebRequest 'http://127.0.0.1:3080/plugins/??dsh-peak-guard/client.js&rev=
 模型调用 → llm/stream 瀑布
               └─ peak-guard 判定 provider/model 是否命中
                    ├─ 不命中（非 DeepSeek / 非目标模型 / 辅助调用）→ 直接放行
-                   ├─ 命中且空闲时段 → 记录日志（可选注入通知）→ 直接放行
+                   ├─ 命中且空闲时段 → 记录日志（可选侧栏提示）→ 直接放行
                    └─ 命中且高峰时段 → 询问用户
                           ├─ 「确认调用」→ 本次放行，并记住这个窗口的批准
                           └─ 「稍后重试」→ 不调用 next()，返回终止 finish 块（不产生费用）
 ```
+
+状态提示只通过日志与内存中的侧栏快照发布。插件**不会**调用 `agent.inject()`：新版 DSH 会把注入的 user 消息送进模型 `next-step`，从而额外启动一次（在 `proceed` 路径上会反复启动的）模型调用。侧边栏每 10 秒轮询一次 `/api/peak-guard/state`；`unaskableAction: 'proceed'` 未能确认时会显示以 `⚠` 开头的高峰警告，核准/空闲提示以 `info` 展示在状态行。
 
 拒绝时返回的是终止错误块：
 
@@ -205,17 +209,18 @@ Web GUI **左侧边栏底部**会出现一行 `峰谷计费守卫`，位于「DS
 - 开关通过宿主侧路由 `GET/POST /api/peak-guard/state` 读写（与 DSH 自带的更新器面板同一条通道）。该路由受 DSH 的浏览器会话防护保护，因此只有你自己的浏览器能改。
 - 宿主侧的 `/api/peak-guard/state` 只会在 `webServer` 服务**激活之后**挂载。`ctx.get()` 在 cordis 里是 strict 的（提供者 fiber 未激活即返回 `undefined`），所以这里用 `ctx.inject(['webServer'], …)` 等待服务，而不是在 `apply` 里直接取。挂载结果会写到 `.peak-guard-state.json.boot.json`，便于离线排错。
 
-> 布局说明：边栏页脚的动作槽（`.footerActions`）本身是**不可换行的横向 flex 行**，同槽位的每个条目都会被强制并排。本插件注入一条作用域 CSS 把该容器改为可换行，并让自己的行占满一整行且 `order: -1`，从而落到「DSH 更新」上方。该规则用 `[class*="footerActions"]` 匹配边栏的哈希类名；若上游改了类名哈希，本行会**退化为与「DSH 更新」并排**（功能不受影响），不会弄坏侧边栏。
+> 布局说明：边栏页脚的动作槽（`.footerActions`）本身是**不可换行的横向 flex 行**，同槽位的每个条目都会被强制并排。本插件注入一条作用域 CSS 把该容器改为可换行，并让自己的行占满一整行且 `order: -1`，从而落到「DSH 更新」上方。该规则用 `[class*="footerActions"]` 匹配边栏的哈希类名，并兼容新版 list slot 在条目外增加 `[data-slot-item]` 行根的 DOM 结构；样式改用当前主题的 `--dsw-alias-*` 令牌。若上游改了类名哈希，本行会**退化为与「DSH 更新」并排**（功能不受影响），不会弄坏侧边栏。
 
 ### 用哪条通道询问
 
-按顺序尝试，任一条可用即可：
+确认统一走公开的 **`ctx.userQuestions.ask`**（问答面板）。它不受审批策略影响，所以在 `danger-full-access`／`never` 策略下也能弹出；面板标题是「峰谷计费确认」。插件不再调用 `ctx.approval`：新版公开契约不提供有效的审批策略查询，而且审批服务在 `never` 下会直接记一次 `rejected`，容易被误读成用户拒绝。
 
-1. **`ctx.approval`（审批面板）** — 仅当该会话的审批策略为 `ask` 时使用。策略为 `never` 时该服务会在分发前直接判定 `rejected`，插件会跳过它，避免为一个用户根本没做的决定写入审批审计对。
-2. **`ctx.userQuestions`（问答面板）** — 独立的交互通道，不受审批策略影响。这也解释了为什么在 `danger-full-access`（审批策略固定为 `never`）的会话里，确认面板依然能弹出来。
-3. **都不可用** — 按 `unaskableAction` 决定：`proceed`（默认，放行并在会话里注入一条明确通知）或 `block`（中止本次调用）。
+`userQuestions` 未挂载、调用报错、返回无法识别的作答或请求被取消时，按 `unaskableAction` 决定：`proceed`（默认，放行并在侧边栏显示 `⚠ 高峰时段未能确认` 的警告，同时写 warn 日志）或 `block`（中止本次调用）。
 
-子智能体默认不询问（`localAgentsOnly: true`）：子智能体是同一循环上的普通 Agent，询问它们会卡住委派；放行并记日志更实用。
+**子智能体：**
+
+- `localAgentsOnly: true`（默认）：只为普通 Agent 询问，`origin: 'subagent'` 的委派子智能体直接放行并记日志，避免卡住委派。
+- `localAgentsOnly: false`：普通 Agent 照常询问；但新版 DSH 的 `userQuestions.ask` 会以 `DELEGATED_CALLER` 拒绝委派子智能体作为提问者。插件不会发这个注定失败的请求，而是把子智能体的高峰调用交给 `unaskableAction`：默认 `proceed` 放行并在侧栏显示醒目的警告，设为 `block` 则中止。
 
 ## 配置
 
@@ -249,12 +254,12 @@ Web GUI **左侧边栏底部**会出现一行 `峰谷计费守卫`，位于「DS
 | `timeZone` | `'Asia/Shanghai'` | 时段所依据的 IANA 时区（北京时间固定 UTC+8，无夏令时）。 |
 | `requireConfirmation` | `true` | `false` = 只提醒不询问，高峰也直接放行。 |
 | `gateAuxiliary` | `false` | 是否连会话标题、compaction 摘要等辅助调用一起询问。 |
-| `notifyOffPeak` | `false` | 空闲时段调用是否也注入一条会话通知（默认只写日志）。 |
-| `unaskableAction` | `'proceed'` | 无可用确认通道时：`proceed` 放行并通知，`block` 中止。 |
+| `notifyOffPeak` | `false` | 空闲时段调用是否也在侧栏显示提示（仅 UI，默认只写日志；不会进入模型上下文）。 |
+| `unaskableAction` | `'proceed'` | 无可用确认通道（含 `localAgentsOnly: false` 下的委派子智能体）时：`proceed` 放行并在侧栏显示 warning，`block` 中止。 |
 | `askTimeoutMs` | `0` | 确认等待上限（毫秒）；**`0` = 不设超时**，一直等到用户作答、请求取消或插件卸载。设为正数后超时按 `unaskableAction` 处理。 |
 | `suppressRepeatAsks` | `true` | 是否记住已作出的决策。 |
 | `askScope` | `'window'` | `window` = 每个高峰时段只问一次（默认）；`call` = 每次模型调用都问。 |
-| `localAgentsOnly` | `true` | `true` 表示只为主 Agent 询问，子智能体直接放行。 |
+| `localAgentsOnly` | `true` | `true`：只问普通 Agent，委派子智能体直接放行。`false`：普通 Agent 仍询问；委派子智能体不能人工确认，按 `unaskableAction` 处理。 |
 | `showPrices` | `true` | 询问文案中是否附价格对比。 |
 | `pricing` | 见下 | 价格表，仅用于展示，不参与判定。 |
 | `statePath` | 插件目录下 `.peak-guard-state.json` | 侧边栏开关的持久化文件路径。 |
@@ -292,12 +297,12 @@ npm run sync:check                # 只报漂移，不写入
 
 产物是**确定性**的：构建戳由 `src/client.js` 与构建脚本的内容哈希派生，而非时间戳。同样的输入总是产出同样的字节，这也是 `build:client:check` 能成立的前提（时间戳方案下每次重建都有差异，就无法判断产物是否过期）。
 
-共 78 项，全部离线、确定性：
+共 89 项，全部离线、确定性：
 
 - `tests/peak.test.js` — 时区换算、窗口边界（含跨午夜与周末）、glob 匹配、价格选择、决策分支、配置校验。
-- `tests/gate.test.js` — 用假 Cordis 上下文驱动真实的 `llm/stream` 监听器：放行路径、审批通道、问答通道（含两种历史返回结构）、拒绝时的终止块、无通道降级、子智能体、决策记忆、信号取消、卸载排空、配置报错。
-- `tests/switch.test.js` — 开关的持久化与容错、`/api/peak-guard/state` 的 GET/POST/405/400、关掉后守卫确实不介入。
-- `tests/client.test.js` — 按客户端模块契约真实执行 `lib/client.js`：注册 id、导出面、注册槽位、样式与布局锚点（含 `box-sizing` 防御规则）、构建标识是否已代入、宽/窄两种形态渲染、关闭态与不可达回退。
+- `tests/gate.test.js` — 用仅暴露当前公开 `agents.get/list` 的假 Cordis 上下文驱动真实的 `llm/stream` 监听器：放行路径、`userQuestions` 问答（含两种历史返回结构）、核准与 fail-open 均不向 `agent.inject()` 排队消息、无通道降级、普通 Agent 与委派子智能体的策略、`askScope: 'call'` 每次都询问、不同无标签窗口与跨 UTC／本地午夜的决策记忆、信号取消、卸载排空、配置报错。
+- `tests/switch.test.js` — 开关的持久化与容错、`/api/peak-guard/state` 的 GET/POST/405/400、关掉后守卫确实不介入；fail-open 警告、核准与空闲提示只出现在 UI 快照中，Agent 收件箱保持为空。
+- `tests/client.test.js` — 按客户端模块契约真实执行 `lib/client.js`：注册 id、导出面、注册槽位、当前 `--dsw-alias-*` 主题令牌与新版 `[data-slot-item]` 布局选择器、构建标识是否已代入、宽/窄两种形态渲染、关闭态与不可达回退。
 
 ### 持续集成
 
@@ -315,8 +320,9 @@ npm run sync:check                # 只报漂移，不写入
 - **判定时刻是假设**：按调用发起时刻分类，官方未定义口径。
 - **辅助调用默认不拦截**：会话标题与 compaction 摘要默认放行（`gateAuxiliary: true` 可开启）。
 - **价格表会过期**：它只影响展示。
-- **子智能体默认不询问**：见 `localAgentsOnly`。
-- **确认面板呈现是通用的**：询问复用 DSH 自带的审批/问答面板，因此面板标题呈现为 `llm.call`，完整信息（模型路由、时间、峰谷窗口、价格）在面板正文里。
+- **子智能体不提供互动确认**：默认直接放行；`localAgentsOnly: false` 时走 `unaskableAction`。新版 DSH 拒绝委派子智能体调用 `userQuestions.ask`，所以不会弹窗。
+- **确认走问答面板**：不再借用审批面板，也就不会写入审批审计对或显示 `llm.call` 标题。面板标题为「峰谷计费确认」，完整信息（模型路由、时间、峰谷窗口、价格）在正文里。
+- **提示只在侧栏展示，不写入对话**：提醒不会进入 Session 或模型上下文，因此不会改变模型输出，也不会因“提醒”额外计费；代价是侧栏未打开时最多约 10 秒才显示最新状态。
 - **侧边栏条目是宿主侧自绘的**：它不复用 DSH 设置页的组件，只注册到 `sidebar.footer.action`（「设置」上方）这一个槽位。该槽位默认不可换行，本插件用一条作用域 CSS 让它换行以便堆叠；若上游改了类名哈希，本行会退化为与「DSH 更新」并排（功能不受影响）。
 - **代码改动需要重启 + 刷新**：patch 行实时生效，但模块热替换在随附组合里是关闭的；浏览器半部的改动还需要刷新页面。副本安装模式下还必须先 `node sync.mjs`。
 

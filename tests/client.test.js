@@ -248,9 +248,26 @@ test('apply injects its stylesheet exactly once', () => {
   // instead of being forced beside the shipped updater row.
   assert.match(tag.textContent, /\[class\*="footerActions"\]/)
   assert.match(tag.textContent, /flex-wrap:wrap/)
-  // Defence in depth: the container re-asserts border-box on this row, so a
-  // lost row-level rule still cannot clip it.
-  assert.match(tag.textContent, /\[class\*="footerActions"\] > \.peak-guard-row\{box-sizing:border-box/)
+  // DSH 0.2.3+ wraps every list-slot entry in a [data-slot-item] row root.
+  // A direct-child selector therefore stops matching; the defence rule must
+  // reach the row as a descendant and the base rule carries its own max-width.
+  assert.match(tag.textContent, /\[class\*="footerActions"\] \.peak-guard-row\{box-sizing:border-box;max-width:100%\}/)
+  assert.doesNotMatch(tag.textContent, /footerActions"\] > \.peak-guard-row/)
+  assert.match(tag.textContent, /\.peak-guard-row\{[^}]*max-width:100%/)
+  // Current DSH themes publish --dsw-alias-* tokens; the old --theme-fg-*
+  // names no longer exist and made the row fall back to dark-theme colours.
+  for (const token of [
+    '--dsw-alias-label-primary',
+    '--dsw-alias-label-secondary',
+    '--dsw-alias-bg-layer-2',
+    '--dsw-alias-state-idle-primary',
+    '--dsw-alias-brand-primary',
+    '--dsw-alias-state-success-primary',
+    '--dsw-alias-state-error-primary',
+  ]) {
+    assert.ok(tag.textContent.includes(`var(${token},`), `theme token ${token} must be used`)
+  }
+  assert.doesNotMatch(tag.textContent, /--theme-(?:fg|bg)-/, 'removed legacy theme tokens must not remain')
   assert.equal(effectCleanups.length, 1, 'the style tag has a disposer')
 })
 
@@ -296,6 +313,34 @@ test('a disabled snapshot renders the off state', async () => {
   )
   assert.match(html, /data-on="false"/)
   assert.match(html, /已关闭：所有调用直接放行/)
+})
+
+test('a fail-open warning replaces the status line so it is visible without opening a conversation', async () => {
+  const notice = {
+    level: 'warning',
+    summary: '高峰时段未能确认：deepseek-official/deepseek-flash',
+    text: '[dsh-peak-guard] 无法发出确认请求（none），已按 unaskableAction: proceed 继续调用。',
+    at: '2026-12-15T01:50:00.000Z',
+  }
+  const { html } = await renderRow(
+    moduleTable({ snapshot: { ...SNAPSHOT, notice } }),
+    { wide: true, t: (key) => key },
+  )
+  assert.match(html, /peak-guard-status">⚠ 高峰时段未能确认：deepseek-official\/deepseek-flash/)
+})
+
+test('an approved-call info status is shown in the sidebar row', async () => {
+  const notice = {
+    level: 'info',
+    summary: '高峰时段已确认：deepseek-official/deepseek-flash',
+    text: '[dsh-peak-guard] 已在高峰时段确认调用 deepseek-official/deepseek-flash。',
+    at: '2026-12-15T01:51:00.000Z',
+  }
+  const { html } = await renderRow(
+    moduleTable({ snapshot: { ...SNAPSHOT, notice } }),
+    { wide: true, t: (key) => key },
+  )
+  assert.match(html, /peak-guard-status">高峰时段已确认：deepseek-official\/deepseek-flash/)
 })
 
 test('an unreachable host renders a readable fallback', async () => {

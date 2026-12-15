@@ -17,6 +17,10 @@ plugin name and an enable/disable switch.
 > the Chinese label `峰谷计费守卫`. All three refer to this one plugin; only the
 > package id is load-bearing.
 
+> **Compatibility: requires DSH `^0.3.0-rc.2` (tested on `0.3.0-rc.2`).** The
+> current code uses that release's `ctx.agents`, `ctx.userQuestions`, and theme
+> tokens; older DSH releases are no longer supported.
+
 - **Interception point:** the `llm/stream` waterfall on `ctx.llm`, which covers
   *every* model call: the main conversation loop, subagents, compaction
   summaries, and session-title generation.
@@ -200,11 +204,19 @@ show `- id: peak-guard` under the profile patch layer.
 model call → llm/stream waterfall
                 └─ peak-guard classifies the provider/model
                      ├─ no match (other provider / model / auxiliary) → pass through
-                     ├─ match inside an off-peak window → log (optionally notify) → pass through
+                     ├─ match inside an off-peak window → log (optional sidebar notice) → pass through
                      └─ match inside a peak window → ask the user
                             ├─ approved → dispatch, and remember it for this window
                             └─ declined → terminal finish chunk, next() never called
 ```
+
+Status messages are published only as log lines and an in-memory sidebar snapshot. The plugin
+**never calls `agent.inject()`**: current DSH sends injected user messages to
+the model as `next-step` input and starts another model call while one is
+pending. On the fail-open path that reminder would re-enter the gate and allow
+again forever. The sidebar polls `/api/peak-guard/state` every 10 seconds; an
+unconfirmed `proceed` call shows a `⚠` peak warning, and approved/off-peak
+statuses are shown as `info`.
 
 A declined call yields `{ type: 'finish', reason: { kind: 'error', failure: {
 code: 'PEAK_HOUR_DECLINED' } } }`. That code is deliberately outside
@@ -248,28 +260,36 @@ live standing, and the switch; collapsed to the rail, a single status dot
 > others. The plugin injects one scoped stylesheet that makes that container
 > wrap, gives its row the full line, and sets `order: -1` so the line comes
 > first — above the updater row. The anchor matches the hashed class by its
-> stable `footerActions` fragment; if a future DSH changes that hash the row
-> degrades to sitting beside the updater row (still fully functional) rather than
+> stable `footerActions` fragment and works with the `[data-slot-item]` row root
+> that DSH list slots add around entries. Colours come from the current
+> `--dsw-alias-*` theme tokens. If a future DSH changes the hash the row degrades
+> to sitting beside the updater row (still fully functional) rather than
 > breaking the sidebar.
 
 ### Which channel asks
 
-Tried in order, first available wins:
+Confirmation uses the public **`ctx.userQuestions.ask`** service. It is
+independent of the approval policy, so the panel still appears in a
+`danger-full-access` session and its title is `峰谷计费确认`. The plugin no
+longer calls `ctx.approval`: the public contract exposes no effective-policy
+query, and the approval service records `rejected` under `never` before any
+user decision, which could be mistaken for a real refusal.
 
-1. **`ctx.approval`** — only when the session's approval policy is `ask`. Under
-   `never` the service answers `rejected` before any answerer runs, so the
-   plugin skips it rather than burning a durable audit pair on a decision the
-   user never made.
-2. **`ctx.userQuestions`** — an independent interactive channel unaffected by
-   the approval policy. This is why the confirmation still appears in a
-   `danger-full-access` session, whose approval policy is pinned to `never`.
-3. **Neither available** — `unaskableAction` decides: `proceed` (default) allows
-   the call and injects an explicit notice into the conversation, or `block`
-   refuses it.
+If `userQuestions` is missing, throws, returns an unrecognised answer, or the
+request is cancelled, `unaskableAction` decides: `proceed` (default) allows the
+call and shows a `⚠ 高峰时段未能确认` warning in the sidebar (plus a warn log), or
+`block` refuses it.
 
-Subagent calls are not asked about by default (`localAgentsOnly: true`):
-subagents are ordinary agents on the same loop, and blocking them stalls
-delegation, so they pass through with a log line.
+**Subagents:**
+
+- `localAgentsOnly: true` (default): only ordinary agents are asked. Delegated
+  subagents (`origin: 'subagent'`) pass through with a log line, which avoids
+  stalling delegation.
+- `localAgentsOnly: false`: ordinary agents are still asked, but current DSH
+  rejects a delegated subagent as the caller of `userQuestions.ask` with
+  `DELEGATED_CALLER`. The plugin does not send that doomed request; a peak call
+  from a delegated subagent follows `unaskableAction` — the default `proceed`
+  allows it and shows a visible warning in the sidebar, while `block` refuses.
 
 ## Configuration
 
@@ -303,13 +323,13 @@ Override the `peak-guard` row's `config` in the profile patch. A patch
 | `timeZone` | `'Asia/Shanghai'` | IANA zone the windows are quoted in. |
 | `requireConfirmation` | `true` | `false` warns without asking; peak calls pass through. |
 | `gateAuxiliary` | `false` | Also gate session-title and compaction calls. |
-| `notifyOffPeak` | `false` | Inject a conversation notice for off-peak calls too. |
-| `unaskableAction` | `'proceed'` | No usable channel: `proceed` allows and notifies, `block` refuses. |
+| `notifyOffPeak` | `false` | Show an `info` sidebar notice for off-peak calls too (UI only; never enters model context). |
+| `unaskableAction` | `'proceed'` | No usable channel (including a delegated subagent with `localAgentsOnly: false`): `proceed` allows and shows a sidebar warning, `block` refuses. |
 | `askTimeoutMs` | `0` | Confirmation budget in ms. **`0` waits until the user answers**, the request is cancelled, or the plugin is disposed; a positive value treats expiry as unanswered. |
 | `suppressRepeatAsks` | `true` | Whether decisions are remembered at all. |
 | `askScope` | `'window'` | `window` asks once per peak window (default); `call` asks on every model call. |
 | `statePath` | `.peak-guard-state.json` beside the plugin | Where the sidebar switch is persisted. |
-| `localAgentsOnly` | `true` | Ask only for root agents; let subagents through. |
+| `localAgentsOnly` | `true` | `true`: ask ordinary agents only and let delegated subagents through. `false`: keep asking ordinary agents; delegated subagents cannot be asked and follow `unaskableAction`. |
 | `showPrices` | `true` | Include the price comparison in the prompt. |
 | `pricing` | see below | Presentation-only price table; it never affects classification. |
 
@@ -337,23 +357,28 @@ identical bytes, which is the precondition for `build:client:check` meaning
 anything — under a timestamp, every rebuild would differ and no check could tell
 a stale artifact from a fresh one.
 
-78 deterministic, fully offline tests:
+89 deterministic, fully offline tests:
 
 - `tests/peak.test.js` — timezone conversion, window boundaries (including
   wraparound and weekends), glob matching, price selection, every decision
   branch, and config validation.
 - `tests/gate.test.js` — drives the real `llm/stream` listener through a fake
-  Cordis context: pass-through, the approval channel, the user-questions channel
-  (both answer shapes it has shipped), the refusal chunk, degradation with no
-  channel, subagents, the decision memo, signal cancellation, disposal, and loud
-  config errors.
+  Cordis context exposing only the current public `agents.get/list`: pass-through,
+  `userQuestions` confirmation (both answer shapes it has shipped), zero
+  `agent.inject()` messages after approval or fail-open, degradation with no
+  channel, ordinary versus delegated agents, a prompt for every call under
+  `askScope: 'call'`, separate unlabeled windows and UTC/local-midnight memo
+  boundaries, signal cancellation, disposal, and loud config errors.
 - `tests/switch.test.js` — switch persistence and its tolerant reads, the
-  `GET`/`POST`/`405`/`400` behaviour of `/api/peak-guard/state`, and proof that a
-  disabled switch lets calls through untouched.
+  `GET`/`POST`/`405`/`400` behaviour of `/api/peak-guard/state`, proof that a
+  disabled switch lets calls through untouched, and that fail-open, approved,
+  and off-peak statuses appear only in the UI snapshot while the Agent inbox
+  stays empty.
 - `tests/client.test.js` — executes `lib/client.js` for real against the client
   module contract: the registration id, the exported surface, the slot it claims
-  (the footer action above Settings), style injection, and rendering in both the
-  wide and rail forms including the disabled and unreachable-host states.
+  (the footer action above Settings), current `--dsw-alias-*` theme tokens, the
+  `[data-slot-item]`-compatible layout selector, style injection, and rendering
+  in both the wide and rail forms including the disabled and unreachable-host states.
 
 ### Continuous integration
 
@@ -375,10 +400,16 @@ become a no-op and stale artifacts would pass.
   the provider does not document the rule.
 - **Auxiliary calls are ungated by default** (`gateAuxiliary: true` changes it).
 - **The price table will go stale**; it is presentation only.
-- **Subagents are not asked by default** (see `localAgentsOnly`).
-- **The confirmation panel is the shipped one**: the plugin reuses DSH's
-  approval/question panel, so the panel title reads `llm.call` while the reason
-  text carries the full detail (route, time, windows, prices).
+- **Subagents cannot be asked interactively**: they pass through by default;
+  with `localAgentsOnly: false` they follow `unaskableAction`. Current DSH rejects
+  a delegated subagent as a `userQuestions.ask` caller, so no panel appears.
+- **Confirmation uses the question panel**: the plugin no longer borrows the
+  approval panel, so it writes no approval audit pair and shows no `llm.call`
+  title. The panel header is `峰谷计费确认`; the full detail (route, time,
+  windows, prices) is in its body.
+- **Notices stay in the sidebar**: they never enter the Session or model
+  context and trigger no model call. The trade-off is that the sidebar poll may
+  surface a new status up to about 10 seconds late.
 - **The sidebar row is self-drawn**: it registers into the
   `sidebar.footer.action` seat (the row above Settings) rather than reusing a
   settings component, so it matches that row's neighbours without inheriting

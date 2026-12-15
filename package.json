@@ -1,6 +1,6 @@
 {
   "name": "dsh-peak-guard",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "DeepSeek peak/off-peak (峰谷) cost guard for DSH: confirms model calls dispatched inside DeepSeek's peak windows, with a sidebar enable/disable switch",
   "type": "module",
   "main": "index.js",
@@ -65,6 +65,7 @@
     }
   },
   "engines": {
+    "dsh": "^0.3.0-rc.2",
     "node": "^22.19.0 || >=24.0.0"
   },
   "scripts": {

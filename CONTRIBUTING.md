@@ -15,7 +15,7 @@ git clone https://github.com/msyrain/dsh-peak-guard.git
 cd dsh-peak-guard
 npm ci --ignore-scripts     # 零运行时依赖，这步只是校验锁文件
 
-npm test                    # 78 项离线测试，不需要网络/DSH/密钥
+npm test                    # 89 项离线测试，不需要网络/DSH/密钥
 ```
 
 要装进正在运行的 DSH 里实际看效果：
@@ -84,7 +84,7 @@ node --test tests/peak.test.js   # 单个文件
 | 文件 | 覆盖什么 |
 |---|---|
 | `tests/peak.test.js` | 时区换算、窗口边界（含跨午夜与周末）、glob、价格选择、决策分支、配置校验 |
-| `tests/gate.test.js` | 用假 Cordis 上下文驱动真实的 `llm/stream` 监听器：放行、审批通道、问答通道、拒绝块、无通道降级、子智能体、决策记忆、信号取消、卸载 |
+| `tests/gate.test.js` | 用符合新版公开接口的假 Cordis 上下文驱动真实的 `llm/stream` 监听器：放行、问答确认、不调用 `agent.inject()`、拒绝块、无通道降级、普通 Agent／委派子智能体、`askScope: 'call'`、窗口／跨午夜记忆、信号取消、卸载 |
 | `tests/switch.test.js` | 开关持久化、`/api/peak-guard/state` 的 GET/POST/405/400、关掉后守卫不介入 |
 | `tests/client.test.js` | 按客户端模块契约真实**执行** `lib/client.js`：注册 id、导出面、槽位、样式与布局锚点、构建戳、宽/窄渲染 |
 

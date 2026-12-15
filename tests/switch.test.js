@@ -51,15 +51,18 @@ function fakeResponse() {
  * @param {object} [options] - test overrides.
  * @param {string} [options.statePath] - where the switch persists.
  * @param {boolean} [options.withServer] - whether `ctx.get('webServer')` answers.
+ * @param {object} [options.questions] - an optional `ctx.userQuestions` double.
+ * @param {object} [options.config] - plugin config overrides.
  * @returns {object} the harness.
  */
 function harness(options = {}) {
   const routes = new Map()
   const warnings = []
+  const injected = []
   const agent = {
     id: 'session-1',
     session: { id: 'session-1' },
-    inject: () => {},
+    inject: (message) => { injected.push(message) },
   }
   const webServer = options.withServer === false ? undefined : {
     register(route) {
@@ -70,8 +73,8 @@ function harness(options = {}) {
   const listeners = new Map()
   const ctx = {
     logger: { info: () => {}, debug: () => {}, warn: (m) => warnings.push(String(m)) },
-    get: (key) => (key === 'webServer' ? webServer : undefined),
-    agents: { get: (id) => (id === agent.id ? agent : undefined), roots: () => [agent] },
+    get: (key) => (key === 'webServer' ? webServer : key === 'userQuestions' ? options.questions : undefined),
+    agents: { get: (id) => (id === agent.id ? agent : undefined), list: () => [agent] },
     on: (event, listener) => {
       listeners.set(event, listener)
       return () => listeners.delete(event)
@@ -91,11 +94,13 @@ function harness(options = {}) {
   apply(ctx, {
     peakWindows: ALWAYS_PEAK,
     askTimeoutMs: 0,
+    ...(options.config ?? {}),
     ...(options.statePath === undefined ? {} : { statePath: options.statePath }),
   })
   return {
     routes,
     warnings,
+    injected,
     /** Invoke the registered route handler. */
     route: (req) => {
       const handler = routes.get('/api/peak-guard/state')
@@ -270,6 +275,66 @@ test('the boot report proves whether the route mounted', () => {
     assert.equal(existsSync(`${none.path}.boot.json`), false)
   } finally {
     none.cleanup()
+  }
+})
+
+test('a fail-open decision is exposed only as a sidebar warning, never as an agent message', async () => {
+  const { path, cleanup } = tempStatePath('ui-warning')
+  try {
+    const h = harness({ statePath: path })
+    assert.equal(await h.dispatchReached(), true)
+    assert.equal(h.injected.length, 0, 'no message may be queued as a model-visible next step')
+
+    const res = await h.route({ method: 'GET' })
+    const notice = res.json().notice
+    assert.equal(notice.level, 'warning')
+    assert.match(notice.summary, /高峰时段未能确认/)
+    assert.match(notice.text, /无法发出确认请求/)
+    assert.equal(Number.isFinite(Date.parse(notice.at)), true)
+
+    // Turning the guard off clears the transient alert from the next snapshot.
+    const off = await h.route({ method: 'POST', body: JSON.stringify({ enabled: false }) })
+    assert.equal('notice' in off.json(), false)
+  } finally {
+    cleanup()
+  }
+})
+
+test('an approved confirmation publishes an info status without touching the agent inbox', async () => {
+  const { path, cleanup } = tempStatePath('ui-approved')
+  try {
+    const h = harness({
+      statePath: path,
+      questions: {
+        ask: async () => ({ answers: [{ id: 'dsh-peak-guard', selected: ['确认调用'] }] }),
+      },
+    })
+    assert.equal(await h.dispatchReached(), true)
+    assert.equal(h.injected.length, 0)
+    const notice = (await h.route({ method: 'GET' })).json().notice
+    assert.equal(notice.level, 'info')
+    assert.match(notice.summary, /高峰时段已确认/)
+    assert.match(notice.text, /deepseek-official\/deepseek-flash/)
+  } finally {
+    cleanup()
+  }
+})
+
+test('notifyOffPeak publishes a sidebar notice without enqueuing another model step', async () => {
+  const { path, cleanup } = tempStatePath('ui-offpeak')
+  try {
+    const h = harness({
+      statePath: path,
+      config: { notifyOffPeak: true, peakWindows: [{ start: '00:00', end: '00:00' }] },
+    })
+    assert.equal(await h.dispatchReached(), true)
+    assert.equal(h.injected.length, 0)
+    const notice = (await h.route({ method: 'GET' })).json().notice
+    assert.equal(notice.level, 'info')
+    assert.match(notice.summary, /空闲时段/)
+    assert.match(notice.text, /按空闲价计费/)
+  } finally {
+    cleanup()
   }
 })
 

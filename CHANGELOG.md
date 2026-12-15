@@ -13,6 +13,50 @@ adheres to [Semantic Versioning](https://semver.org/).
 
 暂无。/ Nothing yet.
 
+## [0.4.0] - 2026-12-15
+
+恢复对 DSH `0.3.0-rc.2` 的兼容，并修复代码审查发现的确认、通知与决策记忆问题。
+本版要求 DSH `^0.3.0-rc.2`；不再支持旧版 DSH。
+
+### 兼容性修复 / Compatibility
+
+- **移除已删除的 `ctx.agents.roots()`**：默认的 `localAgentsOnly: true` 路径改用当前迁移契约
+  `agent.session.header.origin === 'subagent'` 识别委派子智能体。旧代码在高峰调用时会抛
+  `TypeError`，弹窗不出现且调用无法正常放行。
+- **不再依赖 `ctx.approval.effectivePolicy()` 私有方法**：确认统一走公开的
+  `ctx.userQuestions.ask`，不受审批策略影响；不再产生审批审计对，也不再把问答面板误写成
+  `llm.call` 审批。
+- **委派子智能体不再发起必被拒绝的询问**：DSH 0.3 的 `userQuestions.ask` 对
+  `origin: 'subagent'` 返回 `DELEGATED_CALLER`。`localAgentsOnly: false` 时普通 Agent
+  仍询问；委派子智能体直接按 `unaskableAction` 处理——默认 `proceed` 放行并在侧栏显示警告，
+  `block` 中止并说明原因。
+- **侧边栏样式跟随当前 DSH**：旧 `--theme-fg-*`／`--theme-bg-hover` 换成当前
+  `--dsw-alias-*` 令牌；兼容 list slot 新增的 `[data-slot-item]` 行根，直接子选择器改为后代选择器。
+- **声明兼容版本**：`package.json` 增补 `engines.dsh: "^0.3.0-rc.2"`，锁文件与包测试同步。
+
+### 审查修复 / Review fixes
+
+- **阻断：通知不再注入 Agent，彻底避免额外/无限模型调用**。代码审查发现
+  `agent.inject()` 在 DSH 0.3 中把 user 消息排入 `next-step`，Agent 循环只要该队列非空就会继续
+  下一步，模型也会看到这些消息。核准后的通知会多触发一次计费调用；默认的 fail-open
+  `unaskableAction: 'proceed'` 每次继续又注入通知，`notifyOffPeak: true` 也会形成同样的
+  无限续步。现在删除消息构造、动态导入和所有 `agent.inject()` 调用；`recordNotice()` 只把最后
+  状态保存在宿主内存，通过已有鉴权路由 `GET /api/peak-guard/state` 供侧栏状态行展示（警告带
+  `⚠`），不写 Session、不进模型上下文、不唤醒 Agent。侧栏轮询由 60 秒缩短为 10 秒，使
+  fail-open 警告更快可见。测试断言所有通知路径的 Agent 收件箱保持为空。
+- **修复 `askScope: 'call'` 不按承诺每次询问**：`suppressRepeatAsks` 默认 `true` 时旧代码仍写
+  per-agent 记忆，导致 `call` 模式在同一 Agent／路由／窗口内只问一次。现在只在
+  `askScope: 'window'` 且 `suppressRepeatAsks: true` 时读写进程级记忆；`call` 每次命中都询问。
+- **决策记忆不再跨同名窗口串用**：`decide()` 暴露 DSH 时区下的本地日期与匹配窗口标识；
+  `decisionWindowKey()` 优先使用归一化到分钟的下一个空闲边界作为一次连续高峰发生的身份。
+  同一窗口内不同秒仍共用批准，跨午夜的同一次高峰保持同一键，而同一日两个未命名的独立窗口
+  不会再复用彼此的批准。
+- 修正文档与实现不一致：`end === start` 是空区间，只有 `end < start` 才表示跨午夜。
+- 测试替身不再给普通 Agent 伪造无效的 `origin: 'user'`，只给委派 Agent 标 `subagent`。
+- 回归测试从 78 项增至 89 项：移除模拟旧 `approval`／`roots()` 的用例，测试替身只提供当前
+  公开的 `agents.get/list`；新增委派子智能体、零 `agent.inject()`／UI 快照通知、`askScope: 'call'`
+  每次询问、主题令牌／布局选择器、本地日期与跨窗口及跨午夜记忆的覆盖。
+
 ## [0.3.0] - 2026-10-09
 
 `0.3.0` 是一次纯维护版本：删除死代码、合并重复实现、修正文档。
@@ -92,6 +136,7 @@ adheres to [Semantic Versioning](https://semver.org/).
   清单名就是浏览器模块表的键，不能随意改）；仓库名与 README 标题用 `deepseek-peak-guard`；
   侧边栏显示中文标签 `峰谷计费守卫`。
 
-[Unreleased]: https://github.com/msyrain/dsh-peak-guard/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/msyrain/dsh-peak-guard/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/msyrain/dsh-peak-guard/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/msyrain/dsh-peak-guard/releases/tag/v0.3.0
 [0.2.0]: https://github.com/msyrain/dsh-peak-guard/releases/tag/v0.2.0

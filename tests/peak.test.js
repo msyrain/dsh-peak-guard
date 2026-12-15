@@ -57,7 +57,9 @@ test('zonedFields renders Beijing wall-clock fields', () => {
 
 test('zonedFields normalizes the midnight hour', () => {
   // 2026-09-10T16:00Z is 2026-09-11 00:00 Beijing.
-  assert.equal(zonedFields(new Date('2026-09-10T16:00:00Z'), 'Asia/Shanghai').clock, '00:00')
+  const fields = zonedFields(new Date('2026-09-10T16:00:00Z'), 'Asia/Shanghai')
+  assert.equal(fields.clock, '00:00')
+  assert.equal(fields.date, '2026-09-11', 'the date is the zoned calendar date, not the UTC one')
 })
 
 test('parseClock accepts only a valid HH:MM literal', () => {
@@ -91,6 +93,13 @@ test('windowClaims supports a window that wraps past midnight', () => {
   // 02:00 Beijing is outside the wrapped range, and 18:00 Beijing is before it opens.
   assert.equal(windowClaims(wrapped, zonedFields(new Date('2026-09-09T18:00:00Z'), 'Asia/Shanghai')), false)
   assert.equal(windowClaims(wrapped, zonedFields(new Date('2026-09-09T10:00:00Z'), 'Asia/Shanghai')), false)
+})
+
+test('windowClaims treats identical endpoints as an empty interval', () => {
+  assert.equal(
+    windowClaims({ start: '09:00', end: '09:00' }, zonedFields(WED_MORNING_PEAK, 'Asia/Shanghai')),
+    false,
+  )
 })
 
 test('classifyInstant matches the official peak windows', () => {
@@ -211,6 +220,20 @@ test('decide asks for confirmation at peak', () => {
   assert.equal(result.reason, 'peak')
   assert.equal(result.pricing.entry.label.startsWith('deepseek-flash'), true)
   assert.equal(result.window.localTime, '10:00')
+})
+
+test('decide gives unlabeled peak windows distinct identities in the same local day', () => {
+  const call = { provider: 'deepseek-official', model: 'deepseek-flash' }
+  const custom = normalizeConfig({
+    peakWindows: [{ start: '09:00', end: '10:30' }, { start: '11:00', end: '12:00' }],
+  })
+  const first = decide({ now: WED_MORNING_PEAK, config: custom, call })
+  const second = decide({ now: new Date('2026-09-09T03:30:00Z'), config: custom, call })
+  assert.equal(first.window.date, '2026-09-09')
+  assert.equal(first.window.windowId, '09:00-10:30/daily')
+  assert.equal(second.window.date, '2026-09-09')
+  assert.equal(second.window.windowId, '11:00-12:00/daily')
+  assert.notEqual(first.window.windowId, second.window.windowId)
 })
 
 test('nextOffPeak finds the transition a refusing user is waiting for', () => {

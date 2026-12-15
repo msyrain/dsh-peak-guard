@@ -17,7 +17,7 @@
 
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, relative } from 'node:path'
 import { test } from 'node:test'
@@ -121,4 +121,14 @@ test('the declaration covers the repository it lives in', () => {
     assert.ok(files.has(required), `${required} is part of the package and must be declared`)
   }
   assert.equal(relative(PACKAGE_ROOT, PACKAGE_ROOT), '', 'PACKAGE_ROOT is the package root')
+})
+
+test('the manifest declares the tested DSH range and the lockfile agrees', () => {
+  const manifest = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'package.json'), 'utf8'))
+  const lockfile = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'package-lock.json'), 'utf8'))
+  assert.equal(manifest.engines.dsh, '^0.3.0-rc.2', 'DSH reads engines.dsh as the compatibility requirement')
+  assert.equal(lockfile.version, manifest.version)
+  assert.equal(lockfile.packages[''].version, manifest.version)
+  assert.equal(lockfile.packages[''].engines.dsh, manifest.engines.dsh)
+  assert.equal(lockfile.packages[''].engines.node, manifest.engines.node)
 })
